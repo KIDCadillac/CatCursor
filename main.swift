@@ -1,6 +1,13 @@
 import Cocoa
 import WebKit
 
+// A private, local visual aid. It does not send input or listen to the
+// user's keyboard. Computer Use still performs every real action itself.
+let aiPointNotification = Notification.Name("io.github.catcursor.macos.aiPoint")
+let aiEndNotification = Notification.Name("io.github.catcursor.macos.aiEnd")
+let aiStatusURL = FileManager.default.temporaryDirectory.appendingPathComponent("catcursor-ai-status.json")
+
+
 // A background menu bar app otherwise gets success even while the arrow stays visible.
 func enableBackgroundCursor() -> Bool {
   let handle = dlopen(nil, 0)
@@ -152,7 +159,54 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavi
   var sessionTimer: Timer?
   // Wait for the first physical movement rather than hiding an already
   // remote user's pointer during launch, before the first event arrives.
-  var keepPointer: Bool { alwaysKeep || remote.active || remote.awaitingInput }
+  var keepPointer: Bool { aiOnly || alwaysKeep || remote.active || remote.awaitingInput }
+  lazy var aiOnly = defaults.bool(forKey: "aiOnly")
+  private var aiPoint: NSPoint?
+  private var aiStamp: TimeInterval = 0
+  private var aiMarkers = 0
+  private let aiTimeout: TimeInterval = 8
+
+  func aiStatus(_ visible: Bool) {
+    let state: [String:Any] = ["mode": aiOnly ? "ai" : "manual", "visible": visible,
+       "markers": aiMarkers, "systemPointerPreserved": keepPointer]
+    if let bytes = try? JSONSerialization.data(withJSONObject: state) {
+      try? bytes.write(to: aiStatusURL, options: .atomic)
+    }
+  }
+  @objc func toggleAI() {
+    aiOnly.toggle()
+    defaults.set(aiOnly, forKey: "aiOnly")
+    aiPoint = nil
+    restore()
+    updatePointerMode()
+    if !aiOnly { move() }
+    aiStatus(false)
+    menu()
+  }
+  @objc func aiMark(_ note: Notification) {
+    guard aiOnly, !paused, let info = note.userInfo,
+      let x = info["x"] as? NSNumber, let y = info["y"] as? NSNumber,
+      let primary = NSScreen.screens.first else { return }
+    // Quartz display coordinates use a top-left origin. Convert to AppKit.
+    let p = NSPoint(x: x.doubleValue, y: primary.frame.maxY-y.doubleValue)
+    guard p.x.isFinite, p.y.isFinite, NSScreen.screens.contains(where: {$0.frame.contains(p)}) else { return }
+    let requested=info["action"] as? String ?? ""
+    let action=["left","right","both"].contains(requested) ? requested : ""
+    aiPoint=p
+    aiStamp=ProcessInfo.processInfo.systemUptime
+    aiMarkers+=1
+    // The normal cursor is never hidden by AI mode. Only the decorative
+    // non-interactive panel and its dot are moved to the marked coordinate.
+    releaseCursor()
+    move(action, testPoint:p, testLeft:false)
+    aiStatus(true)
+  }
+  @objc func aiEnd(_ note: Notification) {
+    guard aiOnly else { return }
+    aiPoint=nil
+    restore()
+    aiStatus(false)
+  }
   lazy var alwaysKeep = defaults.bool(forKey: "keepPointer")
   lazy var lowPower =
     defaults.bool(forKey: "lowPower") || CommandLine.arguments.contains("--low-power")
@@ -224,6 +278,10 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavi
       self.remote.checkUU()
       self.updatePointerMode()
     }
+    let notificationCenter = DistributedNotificationCenter.default()
+    notificationCenter.addObserver(self, selector:#selector(aiMark(_:)), name:aiPointNotification, object:nil, suspensionBehavior:.deliverImmediately)
+    notificationCenter.addObserver(self, selector:#selector(aiEnd(_:)), name:aiEndNotification, object:nil, suspensionBehavior:.deliverImmediately)
+    aiStatus(false)
     menu()
     dot.contentView = Laser(frame: dot.contentView!.bounds)
     web.setValue(false, forKey: "drawsBackground")
@@ -260,6 +318,16 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavi
   @objc func refresh(_ clock: CADisplayLink) {
     if lowPower && clock.timestamp - lastRefresh < 1.0 / 60 - 0.002 { return }
     lastRefresh = clock.timestamp
+    if aiOnly && !benchmarkDrag {
+      if let p=aiPoint, ProcessInfo.processInfo.systemUptime-aiStamp<aiTimeout {
+        move(testPoint:p,testLeft:false)
+      } else if aiPoint != nil {
+        aiPoint=nil
+        restore()
+        aiStatus(false)
+      }
+      return
+    }
     if benchmarkDrag {
       let t = clock.timestamp
       move(testPoint: NSPoint(x: 650 + 220 * sin(t * 3), y: 480 + 100 * cos(t * 2)), testLeft: true)
@@ -276,6 +344,7 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavi
       i.state = checked ? .on : .off
     }
     item(paused ? "恢复猫猫光标" : "暂停并恢复系统光标", #selector(toggle))
+    item("AI 专属光标（实验）", #selector(toggleAI), 0, aiOnly)
     item("低占用模式（60 帧）", #selector(toggleRate), 0, lowPower)
     item("始终保留系统指针", #selector(togglePointer), 0, defaults.bool(forKey: "keepPointer"))
     if remote.active {
@@ -332,6 +401,8 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavi
     if ready { web.evaluateJavaScript("stopCat()") }
   }
   func applicationWillTerminate(_ notification: Notification) {
+    DistributedNotificationCenter.default().removeObserver(self)
+    aiStatus(false)
     sessionTimer?.invalidate()
     timer?.invalidate()
     monitors.forEach(NSEvent.removeMonitor)
@@ -342,6 +413,8 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavi
     previous = nil
   }
   func event(_ e: NSEvent) {
+    // In AI-only mode the actual mouse's movement/clicks do not animate the cat.
+    guard !aiOnly else { return }
     let before = remote.active
     remote.inspect(e)
     if keepPointer != lastMode { updatePointerMode() } else if before != remote.active { menu() }
@@ -360,6 +433,7 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavi
     testLeft: Bool? = nil
   ) {
     guard ready, !paused else { return }
+    if aiOnly && testPoint == nil { return }
     // Other apps can reveal the system cursor when changing its shape.
     // Release our previous hide before renewing it to keep counts balanced.
     let now = ProcessInfo.processInfo.systemUptime
@@ -478,6 +552,51 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavi
     restore()
     webView.reload()
   }
+}
+// Explicit marking endpoint for the agent. This is a visual-only process,
+// never an input driver. All callers still use authorized Computer Use.
+let args=CommandLine.arguments
+if args.count>=2 && args[1]=="--ai-status" {
+  if let data=try? Data(contentsOf:aiStatusURL), let message=String(data:data,encoding:.utf8) { print(message) }
+  else { print("AI overlay not running") }
+  exit(0)
+}
+if args.count>=2 && args[1]=="--ai-end" {
+  DistributedNotificationCenter.default().postNotificationName(aiEndNotification, object:nil, userInfo:nil, deliverImmediately:true)
+  exit(0)
+}
+if args.count>=2 && args[1]=="--ai-point" {
+  guard args.count>=4, let x=Double(args[2]),let y=Double(args[3]),x.isFinite,y.isFinite else { fputs("usage: --ai-point x y [left|right|both]\n",stderr);exit(2) }
+  let action=args.count>=5 ? args[4]:""
+  DistributedNotificationCenter.default().postNotificationName(aiPointNotification,object:nil,
+      userInfo:["x":x,"y":y,"action":action], deliverImmediately:true)
+  exit(0)
+}
+if args.count>=2 && args[1]=="--ai-window-point" {
+  guard args.count>=7,let px=Double(args[3]),let py=Double(args[4]),let w=Double(args[5]),let h=Double(args[6]),
+    w>0,h>0,px>=0,py>=0,px<=w,py<=h,
+    let target=NSRunningApplication.runningApplications(withBundleIdentifier:args[2]).first?.processIdentifier,
+    let windows=CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],0) as? [[String:Any]],
+    windows.contains(where:{($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value==target})
+  else { fputs("Target window not visible or coordinates invalid\n",stderr);exit(2) }
+  let candidates=windows.compactMap { win -> (x:CGFloat,y:CGFloat,width:CGFloat,height:CGFloat,score:Double)? in
+    guard (win[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value==target,
+      (win[kCGWindowLayer as String] as? NSNumber)?.intValue==0,
+      let b=win[kCGWindowBounds as String] as? [String:CGFloat],
+      let x=b["X"],let y=b["Y"],let width=b["Width"],let height=b["Height"],
+      width>=80,height>=80 else { return nil }
+    let score=abs(log(Double(width/height)/(w/h)))
+    return (x,y,width,height,score)
+  }.sorted {$0.score<$1.score}
+  guard let b=candidates.first,b.score<0.20,
+    candidates.count==1 || candidates[1].score-b.score>0.02
+    else { fputs("Cannot uniquely match the screenshot to a window\n",stderr);exit(3) }
+  let action=args.count>=8 ? args[7]:""
+  let pointX=b.x+b.width*px/w,pointY=b.y+b.height*py/h
+  DistributedNotificationCenter.default().postNotificationName(aiPointNotification,object:nil,
+      userInfo:["x":pointX,"y":pointY,"action":action],deliverImmediately:true)
+  print("Visual marker requested for",args[2])
+  exit(0)
 }
 let app = NSApplication.shared
 let delegate = App()
