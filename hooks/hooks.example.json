@@ -1,0 +1,28 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^(?:mcp__(?:cua_repl|unified_computer_use|computer_use)__[A-Za-z0-9_]+|computer_use)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 \"$HOME/.codex/hooks/catcursor_hook.py\"",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^(?:mcp__(?:cua_repl|unified_computer_use|computer_use)__[A-Za-z0-9_]+|computer_use)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 \"$HOME/.codex/hooks/catcursor_hook.py\"",
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -19,3 +19,17 @@ CAT="$HOME/Applications/猫猫光标.app/Contents/MacOS/CatCursor"
 - Apple Silicon Mac 已从源码构建并运行。
 - 真实 Computer Use 点击计算器加号，独立浮层标记中心与截图坐标映射一致（误差 0 pt）；真实系统指针保持可见，8 秒后自动隐藏。
 - 注意：这是实验性本地视觉辅助，不是 OpenAI 官方 Computer Use 插件，不会自动捕获所有 AI 操作，必须由使用工具的智能体主动标记。Windows 未实现此模式。
+
+## 本地 Codex 自动触发（官方 Hooks）
+
+macOS 实验版可接入 [Codex Hooks 官方机制](https://learn.chatgpt.com/docs/hooks)。工具开始时显示独立三花猫与「AI 正在操作」标签，在结束约 2.5 秒后隐藏。自动提示不冒充精确点击位置；准确坐标仍可用上面的主动标记接口。
+
+1. 根据本项目构建并安装实验版猫猫光标，在菜单开启 AI 专属光标。保留正常鼠标。
+2. 把 `hooks/catcursor_hook.py` 复制到 `~/.codex/hooks/catcursor_hook.py`；将 `hooks/hooks.example.json` 的两个事件组添加到 `~/.codex/hooks.json`，保留已有 hooks。不要覆盖其他 hooks 或修改信任状态。
+3. 在本地 Codex 设置 → Hooks（或 CLI `/hooks`）审核并信任这两条指定命令。之后以本地 Work/Codex 任务验证实际 Computer Use 工具触发。
+4. 若想取消，在 Hooks 设置禁用这两条钩子，或移除新增的事件组；也可以关闭猫猫菜单的 AI 专属模式。没有钩子信任绕过，钩子不改变工具参数、不批准操作，也不存储截图、提示词、点击内容或键盘数据。
+
+### 支持范围与验证
+- 仅本地编排、执行的 Codex/Work 任务。个人云端 Dot 不运行本地 hooks。Cloud 与企业托管的全局 MCP hooks 规则不同。
+- 钩子只匹配 Computer Use MCP 名称。特殊工具路径可能不发出 hook，需在实际客户端核验。
+- 已通过格式化 PreToolUse/PostToolUse 事件的本机模拟测试：标签和浮层可见、真实指针保留、无虚假点击红点，结束后隐藏。实际 Codex 触发仍待用户审核后验收。

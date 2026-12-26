@@ -145,4 +145,4 @@ open "dist/猫猫光标.app"
 
 ## AI 专属三花光标（macOS 实验分支）
 
-让使用 Computer Use 的智能体主动显示独立猫咪标记，同时保留自己的系统鼠标。标记只用于显示，不代替真实授权的 Computer Use 操作，不自动监听所有 GPT 点击。见 [设置与使用说明](docs/AI-COMPUTER-USE.md)。
+让使用 Computer Use 的智能体主动显示独立猫咪标记，同时保留自己的系统鼠标。标记只用于显示，不代替真实授权的 Computer Use 操作。本地 Codex 可以通过官方 Hooks 自动显示 AI 操作状态，个人云端 Dot 不支持本地钩子。见 [设置与使用说明](docs/AI-COMPUTER-USE.md)。

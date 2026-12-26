@@ -5,6 +5,7 @@ import WebKit
 // user's keyboard. Computer Use still performs every real action itself.
 let aiPointNotification = Notification.Name("io.github.catcursor.macos.aiPoint")
 let aiEndNotification = Notification.Name("io.github.catcursor.macos.aiEnd")
+let aiNoticeNotification = Notification.Name("io.github.catcursor.macos.aiNotice")
 let aiStatusURL = FileManager.default.temporaryDirectory.appendingPathComponent("catcursor-ai-status.json")
 
 
@@ -165,6 +166,34 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavi
   private var aiStamp: TimeInterval = 0
   private var aiMarkers = 0
   private let aiTimeout: TimeInterval = 8
+  private var autoNotice = false
+  private var autoUntil: TimeInterval = 0
+  private var activeNotices: [String:TimeInterval] = [:]
+  private let noticeBadge = overlay(NSRect(x:0,y:0,width:122,height:30),level:0)
+
+  @objc func aiNotice(_ note: Notification) {
+    guard aiOnly,!paused,let info=note.userInfo,let phase=info["phase"] as? String,
+      let token=info["token"] as? String,token.count<=80,
+      let primary=NSScreen.screens.first else { return }
+    let now=ProcessInfo.processInfo.systemUptime
+    if phase=="start" {
+      activeNotices[token]=now+180
+      autoUntil=now+2.5
+    } else if phase=="end" {
+      activeNotices.removeValue(forKey:token)
+      autoUntil=now+2.5
+    } else { return }
+    // No tool-coordinate claim: this is a clearly labelled status indicator.
+    autoNotice=true
+    aiPoint=NSPoint(x:primary.frame.maxX-180,y:primary.frame.maxY-110)
+    aiStamp=now
+    releaseCursor()
+    let p=aiPoint!
+    noticeBadge.setFrameOrigin(NSPoint(x:p.x-61,y:p.y+10))
+    noticeBadge.orderFrontRegardless()
+    move(testPoint:p,testLeft:false)
+    aiStatus(true)
+  }
 
   func aiStatus(_ visible: Bool) {
     let state: [String:Any] = ["mode": aiOnly ? "ai" : "manual", "visible": visible,
@@ -177,6 +206,8 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavi
     aiOnly.toggle()
     defaults.set(aiOnly, forKey: "aiOnly")
     aiPoint = nil
+    autoNotice=false
+    activeNotices.removeAll()
     restore()
     updatePointerMode()
     if !aiOnly { move() }
@@ -192,6 +223,8 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavi
     guard p.x.isFinite, p.y.isFinite, NSScreen.screens.contains(where: {$0.frame.contains(p)}) else { return }
     let requested=info["action"] as? String ?? ""
     let action=["left","right","both"].contains(requested) ? requested : ""
+    autoNotice=false
+    noticeBadge.orderOut(nil)
     aiPoint=p
     aiStamp=ProcessInfo.processInfo.systemUptime
     aiMarkers+=1
@@ -204,6 +237,8 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavi
   @objc func aiEnd(_ note: Notification) {
     guard aiOnly else { return }
     aiPoint=nil
+    autoNotice=false
+    activeNotices.removeAll()
     restore()
     aiStatus(false)
   }
@@ -281,6 +316,18 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavi
     let notificationCenter = DistributedNotificationCenter.default()
     notificationCenter.addObserver(self, selector:#selector(aiMark(_:)), name:aiPointNotification, object:nil, suspensionBehavior:.deliverImmediately)
     notificationCenter.addObserver(self, selector:#selector(aiEnd(_:)), name:aiEndNotification, object:nil, suspensionBehavior:.deliverImmediately)
+    notificationCenter.addObserver(self, selector:#selector(aiNotice(_:)), name:aiNoticeNotification, object:nil, suspensionBehavior:.deliverImmediately)
+    let badgeView=NSView(frame:noticeBadge.contentView!.bounds)
+    badgeView.wantsLayer=true
+    badgeView.layer?.backgroundColor=NSColor(srgbRed:0.12,green:0.13,blue:0.15,alpha:0.90).cgColor
+    badgeView.layer?.cornerRadius=14
+    let badgeLabel=NSTextField(labelWithString:"AI 正在操作")
+    badgeLabel.textColor = .white
+    badgeLabel.font=NSFont.systemFont(ofSize:13,weight:.semibold)
+    badgeLabel.alignment = .center
+    badgeLabel.frame=NSRect(x:0,y:5,width:122,height:20)
+    badgeView.addSubview(badgeLabel)
+    noticeBadge.contentView=badgeView
     aiStatus(false)
     menu()
     dot.contentView = Laser(frame: dot.contentView!.bounds)
@@ -319,7 +366,20 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavi
     if lowPower && clock.timestamp - lastRefresh < 1.0 / 60 - 0.002 { return }
     lastRefresh = clock.timestamp
     if aiOnly && !benchmarkDrag {
-      if let p=aiPoint, ProcessInfo.processInfo.systemUptime-aiStamp<aiTimeout {
+      let now=ProcessInfo.processInfo.systemUptime
+      activeNotices=activeNotices.filter{$0.value>now}
+      if autoNotice {
+        if let p=aiPoint, !activeNotices.isEmpty || now<autoUntil {
+          // A small stroll under the AI activity badge, never a false click.
+          let animated=NSPoint(x:p.x+35*sin(now*1.45),y:p.y)
+          move(testPoint:animated,testLeft:false)
+        } else {
+          autoNotice=false
+          aiPoint=nil
+          restore()
+          aiStatus(false)
+        }
+      } else if let p=aiPoint, now-aiStamp<aiTimeout {
         move(testPoint:p,testLeft:false)
       } else if aiPoint != nil {
         aiPoint=nil
@@ -393,6 +453,7 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavi
   func restore() {
     releaseCursor()
     dot.orderOut(nil)
+    noticeBadge.orderOut(nil)
     panel.orderOut(nil)
     previous = nil
     pressOrigin = nil
@@ -460,7 +521,7 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavi
     guard p != previous || !action.isEmpty || dragging != wasDragging else { return }
     previous = p
     dot.setFrameOrigin(NSPoint(x: p.x - 12, y: p.y - 12))
-    if dragging {
+    if dragging || autoNotice {
       if dot.isVisible { dot.orderOut(nil) }
     } else if !dot.isVisible {
       dot.orderFrontRegardless()
@@ -559,6 +620,12 @@ let args=CommandLine.arguments
 if args.count>=2 && args[1]=="--ai-status" {
   if let data=try? Data(contentsOf:aiStatusURL), let message=String(data:data,encoding:.utf8) { print(message) }
   else { print("AI overlay not running") }
+  exit(0)
+}
+if args.count>=2 && args[1]=="--ai-notice" {
+  guard args.count==4,["start","end"].contains(args[2]),args[3].count<=80 else {exit(2)}
+  DistributedNotificationCenter.default().postNotificationName(aiNoticeNotification,object:nil,
+    userInfo:["phase":args[2],"token":args[3]],deliverImmediately:true)
   exit(0)
 }
 if args.count>=2 && args[1]=="--ai-end" {
