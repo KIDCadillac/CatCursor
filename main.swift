@@ -1,5 +1,5 @@
 import Cocoa
-import WebKit
+import ServiceManagement
 
 // A background menu bar app otherwise gets success even while the arrow stays visible.
 func enableBackgroundCursor() -> Bool {
@@ -123,119 +123,84 @@ final class Laser: NSView {
   }
 }
 
-final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate {
+enum Pointer: String, CaseIterable {
+  case laser = "激光红点"
+  case system = "系统指针"
+  case both = "系统指针和红点"
+
+  var title: String {
+    switch self {
+    case .laser: localized(rawValue, "Laser Dot")
+    case .system: localized(rawValue, "System Pointer")
+    case .both: localized(rawValue, "System Pointer and Laser Dot")
+    }
+  }
+}
+
+final class App: NSObject, NSApplicationDelegate {
+  let defaults = UserDefaults.standard
   let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
   let dot = overlay(NSRect(x: 0, y: 0, width: 24, height: 24), level: 0)
-  let panel = overlay(.zero, level: -1)
-  let web: WKWebView = {
-    let config = WKWebViewConfiguration()
-    // WebKit otherwise limits canvas requestAnimationFrame to about 60 Hz.
-    // This preference belongs to this WKWebView only.
-    let prefs = config.preferences
-    let api = WKPreferences.self as AnyObject
-    let features = NSSelectorFromString("_features")
-    let setter = NSSelectorFromString("_setEnabled:forFeature:")
-    if api.responds(to: features), prefs.responds(to: setter),
-      let list = api.perform(features)?.takeUnretainedValue() as? [NSObject],
-      let cap = list.first(where: {
-        $0.responds(to: NSSelectorFromString("key"))
-          && $0.value(forKey: "key") as? String == "PreferPageRenderingUpdatesNear60FPSEnabled"
-      })
-    {
-      typealias SetFeature = @convention(c) (NSObject, Selector, Bool, NSObject) -> Void
-      unsafeBitCast(prefs.method(for: setter), to: SetFeature.self)(prefs, setter, false, cap)
-    }
-    return WKWebView(frame: .zero, configuration: config)
-  }()
-  lazy var supported = enableBackgroundCursor()
+  var overlays = [DisplayOverlay]()
+  var activeDisplay = 0
+  var panel: NSPanel { overlays[activeDisplay].panel }
+  let motion = Motion()
+  let volume = OutputVolume()
+  let sounds = PetSounds()
   var remote = RemoteInput()
-  var sessionTimer: Timer?
-  // Wait for the first physical movement rather than hiding an already
-  // remote user's pointer during launch, before the first event arrives.
-  var keepPointer: Bool { alwaysKeep || remote.active || remote.awaitingInput }
-  lazy var alwaysKeep = defaults.bool(forKey: "keepPointer")
-  lazy var lowPower =
-    defaults.bool(forKey: "lowPower") || CommandLine.arguments.contains("--low-power")
-  var lastRefresh = -Double.infinity
-  var lastMode = false
-
-  func updatePointerMode() {
-    guard keepPointer != lastMode else { return }
-    lastMode = keepPointer
-    if keepPointer { releaseCursor() }
-    previous = nil
-    menu()
-  }
-
-  func releaseCursor() {
-    if hidden {
-      CGDisplayShowCursor(0)
-      hidden = false
-    }
-  }
-
-  func configureRate() {
-    timer?.preferredFrameRateRange =
-      lowPower
-      ? CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
-      : CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
-    if ready { web.evaluateJavaScript("setLowPower(\(lowPower))") }
-    lastRefresh = -Double.infinity
-  }
-
-  @objc func toggleRate() {
-    lowPower.toggle()
-    defaults.set(lowPower, forKey: "lowPower")
-    configureRate()
-    menu()
-  }
-  @objc func togglePointer() {
-    alwaysKeep.toggle()
-    defaults.set(alwaysKeep, forKey: "keepPointer")
-    updatePointerMode()
-    menu()
-  }
+  lazy var supported = enableBackgroundCursor()
   let visible = dlsym(dlopen(nil, 0), "CGCursorIsVisible").map {
     unsafeBitCast($0, to: (@convention(c) () -> Bool).self)
   }
-  var nextCheck: TimeInterval = 0
-  var hidden = false, paused = false, ready = false, drawn = false
-  var screen: NSRect?
-  var previous: NSPoint?
+  var hidden = false, paused = false, sleeping = false, turning = false
+  var dragging = false, blocked = false
   var pressOrigin: NSPoint?
-  var dragging = false
-  var timer: CADisplayLink?
+  var desktopFrame: NSRect?
   var monitors = [Any]()
-  let defaults = UserDefaults.standard
-  var coat: String { defaults.string(forKey: "coat") ?? "black" }
-  var scale: Double { defaults.double(forKey: "scale") }
+  var clock: CADisplayLink?
+  var sleepTimer: Timer?, sessionTimer: Timer?, updateTimer: Timer?
+  var checkingUpdate = false
+  var settings: NSWindow?
+  var lastFrame = 0.0, statsStart = 0.0, worst = 0.0
+  var frames = 0
+  var lastPosition: NSPoint?
+  var activeUntil = 0.0
+  func mouseActivity() {
+    activeUntil = now + 0.5
+    wake()
+  }
+  var pet: Pet { Pet.all.first { $0.key == defaults.string(forKey: "coat") } ?? Pet.all[0] }
+  var pointer: Pointer { Pointer(rawValue: defaults.string(forKey: "pointer") ?? "") ?? .laser }
+  var lowPower: Bool { defaults.bool(forKey: "lowPower") || args.contains("--low-power") }
+  var keepPointer: Bool { pointer != .laser || remote.active || remote.awaitingInput || blocked }
+  var soundEnabled: Bool { defaults.bool(forKey: "sounds") && !testing }
+  let args = CommandLine.arguments
+  var testing: Bool {
+    args.contains("--self-test") || args.contains("--benchmark-drag")
+      || args.contains("--benchmark")
+  }
+  var now: Double { ProcessInfo.processInfo.systemUptime }
+
   func applicationDidFinishLaunching(_ note: Notification) {
-    defaults.register(defaults: ["scale": 0.78])
-    status.button?.image =
-      NSImage(systemSymbolName: "cat.fill", accessibilityDescription: "猫猫光标")
-      ?? NSImage(systemSymbolName: "pawprint.fill", accessibilityDescription: "猫猫光标")
-    remote.checkUU()
-    lastMode = keepPointer
-    sessionTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-      guard let self, !self.paused, !self.keepPointer,
-        !NSRunningApplication.runningApplications(withBundleIdentifier: "com.netease.uuremote")
-          .isEmpty
-      else { return }
-      self.remote.checkUU()
-      self.updatePointerMode()
-    }
-    menu()
+    defaults.register(defaults: [
+      "coat": "black", "scale": 0.78, "sounds": true, "opacity": 1.0,
+      "showIcon": true,
+      "pointer": defaults.bool(forKey: "keepPointer")
+        ? Pointer.both.rawValue : Pointer.laser.rawValue,
+    ])
+    updateLanguage()
     dot.contentView = Laser(frame: dot.contentView!.bounds)
-    web.setValue(false, forKey: "drawsBackground")
-    web.configuration.userContentController.add(self, name: "status")
-    web.navigationDelegate = self
-    panel.contentView = web
-    let url = Bundle.main.url(forResource: "index", withExtension: "html")!
-    web.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
+    remote.checkUU()
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(visibilityChanged),
+      name: NSWindow.didChangeOcclusionStateNotification, object: dot)
+    // A separate guard runs even when the display link is asleep or suppressed.
+    sessionTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+      self?.guardSession()
+    }
     let mask: NSEvent.EventTypeMask = [
-      .mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp, .rightMouseDown,
-      .otherMouseDown,
-      .scrollWheel,
+      .mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp,
+      .rightMouseDown, .otherMouseDown, .scrollWheel, .rightMouseDragged, .otherMouseDragged,
     ]
     if let global = NSEvent.addGlobalMonitorForEvents(
       matching: mask, handler: { [weak self] e in self?.event(e) })
@@ -251,129 +216,273 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavi
     {
       monitors.append(local)
     }
-    let clock = panel.displayLink(target: self, selector: #selector(refresh(_:)))
-    timer = clock
+    volume.silence = { [weak self] in self?.sounds.stop() }
+    volume.changed = { [weak self] up in
+      guard let self, !self.paused, !self.dragging, !self.testing else { return }
+      self.wake()
+      self.drawFrame(up ? "up" : "down")
+    }
+    volume.start()
+    apply()
+    if !testing { scheduleUpdates() }
+    if !status.isVisible && !testing && !openedAtLogin { openSettings() }
+    if args.contains("--self-test") {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.selfTest() }
+    }
+  }
+
+  var openedAtLogin: Bool {
+    let event = NSAppleEventManager.shared().currentAppleEvent
+    return event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue
+      == keyAELaunchedAsLogInItem
+  }
+
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
+  {
+    openSettings()
+    return true
+  }
+
+  func applicationDidChangeScreenParameters(_ notification: Notification) {
+    clearDisplays()
+    if !paused {
+      wake()
+      drawFrame()
+    }
+  }
+
+  func applicationWillTerminate(_ note: Notification) {
+    paused = true
+    NotificationCenter.default.removeObserver(self)
+    sessionTimer?.invalidate()
+    updateTimer?.invalidate()
+    clock?.invalidate()
+    volume.stop()
+    monitors.forEach(NSEvent.removeMonitor)
+    restore()
+  }
+
+  var nextUU = 0.0
+  func guardSession() {
+    guard !paused else { return }
+    if now >= nextUU {
+      nextUU = now + 2
+      let before = remote.active
+      if !NSRunningApplication.runningApplications(withBundleIdentifier: "com.netease.uuremote")
+        .isEmpty
+      {
+        remote.checkUU()
+      }
+      if before != remote.active { menu() }
+    }
+    visibilityChanged()
+    if !testing && sleeping && NSEvent.mouseLocation != lastPosition { mouseActivity() }
+  }
+
+  // Hide the real arrow only while the replacement itself is visible.
+  // During a drag the animal is the replacement. Never wait for a new frame
+  // to give the pointer back when WindowServer suppresses our windows.
+  @objc func visibilityChanged() {
+    guard !paused, !overlays.isEmpty else {
+      releaseCursor()
+      return
+    }
+    let replacement = dragging ? panel : dot
+    blocked =
+      !panel.isVisible || !replacement.isVisible || !replacement.occlusionState.contains(.visible)
+      || !panel.occlusionState.contains(.visible)
+    if keepPointer || testing {
+      releaseCursor()
+      return
+    }
+    guard supported else { return }
+    if hidden && visible?() == true { releaseCursor() }
+    if !hidden { hidden = CGDisplayHideCursor(0) == .success }
+  }
+  func releaseCursor() {
+    if hidden {
+      CGDisplayShowCursor(0)
+      hidden = false
+    }
+  }
+
+  func configureRate() {
+    let cap: Float = lowPower ? 60 : 120
+    clock?.preferredFrameRateRange = CAFrameRateRange(
+      minimum: min(cap, 60), maximum: cap, preferred: cap)
+    clock?.isPaused = paused || sleeping
+    statsStart = 0
+    frames = 0
+    worst = 0
+  }
+  func sleep() {
+    guard !sleeping, !paused else { return }
+    sleeping = true
     configureRate()
-    clock.add(to: .main, forMode: .common)
+    let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.drawFrame() }
+    sleepTimer = timer
+    RunLoop.main.add(timer, forMode: .common)
   }
-  let benchmarkDrag = CommandLine.arguments.contains("--benchmark-drag")
-  @objc func refresh(_ clock: CADisplayLink) {
-    if lowPower && clock.timestamp - lastRefresh < 1.0 / 60 - 0.002 { return }
-    lastRefresh = clock.timestamp
-    if benchmarkDrag {
-      let t = clock.timestamp
-      move(testPoint: NSPoint(x: 650 + 220 * sin(t * 3), y: 480 + 100 * cos(t * 2)), testLeft: true)
-    } else {
-      move()
-    }
+  func wake() {
+    guard sleeping else { return }
+    sleepTimer?.invalidate()
+    sleepTimer = nil
+    sleeping = false
+    configureRate()
   }
-  func menu() {
-    let m = NSMenu()
-    func item(_ title: String, _ action: Selector, _ tag: Int = 0, _ checked: Bool = false) {
-      let i = m.addItem(withTitle: title, action: action, keyEquivalent: "")
-      i.target = self
-      i.tag = tag
-      i.state = checked ? .on : .off
+
+  func apply() {
+    status.isVisible = defaults.bool(forKey: "showIcon")
+    applyOpacity()
+    if !soundEnabled { sounds.stop() }
+    configureRate()
+    if !paused {
+      wake()
+      drawFrame()
     }
-    item(paused ? "恢复猫猫光标" : "暂停并恢复系统光标", #selector(toggle))
-    item("低占用模式（60 帧）", #selector(toggleRate), 0, lowPower)
-    item("始终保留系统指针", #selector(togglePointer), 0, defaults.bool(forKey: "keepPointer"))
-    if remote.active {
-      m.addItem(withTitle: "远程输入 · 已保留系统指针", action: nil, keyEquivalent: "")
-    }
-    if !keepPointer && !supported {
-      m.addItem(withTitle: "此系统保留原指针", action: nil, keyEquivalent: "")
-    }
-    m.addItem(.separator())
-    item("黑猫", #selector(color(_:)), 0, coat == "black")
-    item("橘猫", #selector(color(_:)), 1, coat == "orange")
-    item("三花猫", #selector(color(_:)), 2, coat == "calico")
-    m.addItem(.separator())
-    for (n, title) in [(55, "小"), (78, "中"), (116, "大")] {
-      item(title, #selector(size(_:)), n, scale == Double(n) / 100)
-    }
-    m.addItem(.separator())
-    item("退出猫猫光标", #selector(quit))
-    status.menu = m
-  }
-  @objc func quit() { NSApp.terminate(nil) }
-  @objc func color(_ item: NSMenuItem) {
-    let coats = ["black", "orange", "calico"]
-    guard coats.indices.contains(item.tag) else { return }
-    defaults.set(coats[item.tag], forKey: "coat")
-    previous = nil
     menu()
   }
-  @objc func size(_ item: NSMenuItem) {
-    defaults.set(Double(item.tag) / 100, forKey: "scale")
-    previous = nil
-    menu()
-  }
+
   @objc func toggle() {
     paused.toggle()
-    timer?.isPaused = paused
     if paused {
       restore()
     } else {
       remote.checkUU()
-      updatePointerMode()
-      move()
+      apply()
     }
     menu()
+    refreshSettings()
   }
+
   func restore() {
     releaseCursor()
-    dot.orderOut(nil)
-    panel.orderOut(nil)
-    previous = nil
-    pressOrigin = nil
+    wake()
+    clock?.isPaused = true
+    sounds.stop()
+    turning = false
     dragging = false
-    screen = nil
-    if ready { web.evaluateJavaScript("stopCat()") }
+    pressOrigin = nil
+    overlays.forEach { $0.hide() }
+    dot.orderOut(nil)
+    motion.reset()
   }
-  func applicationWillTerminate(_ notification: Notification) {
-    sessionTimer?.invalidate()
-    timer?.invalidate()
-    monitors.forEach(NSEvent.removeMonitor)
-    restore()
-  }
-  func applicationDidChangeScreenParameters(_ notification: Notification) {
-    screen = nil
-    previous = nil
-  }
+
+  @objc func quit() { NSApp.terminate(nil) }
+
   func event(_ e: NSEvent) {
+    guard !paused, !testing else { return }
     let before = remote.active
     remote.inspect(e)
-    if keepPointer != lastMode { updatePointerMode() } else if before != remote.active { menu() }
-    guard !paused else { return }
+    if before != remote.active { menu() }
+    if keepPointer { releaseCursor() }
+    mouseActivity()
     switch e.type {
-    case .mouseMoved, .leftMouseDragged: return  // coalesce movement on the display link
-    case .scrollWheel: move("scroll", e.scrollingDeltaX, -e.scrollingDeltaY)
-    case .leftMouseUp: move()
-    case .leftMouseDown: move(e.modifierFlags.contains(.control) ? "right" : "left")
-    case .rightMouseDown: move("right")
-    default: move("both")
+    case .scrollWheel: drawFrame("scroll", e.scrollingDeltaX, -e.scrollingDeltaY)
+    case .leftMouseDown: drawFrame(e.modifierFlags.contains(.control) ? "right" : "left")
+    case .rightMouseDown: drawFrame("right")
+    case .otherMouseDown: drawFrame("both")
+    case .leftMouseUp: drawFrame()
+    default:
+      if !dragging && pointer != .system { moveDot(NSEvent.mouseLocation) }
     }
   }
-  func move(
-    _ action: String = "", _ dx: CGFloat = 0, _ dy: CGFloat = 0, testPoint: NSPoint? = nil,
-    testLeft: Bool? = nil
-  ) {
-    guard ready, !paused else { return }
-    // Other apps can reveal the system cursor when changing its shape.
-    // Release our previous hide before renewing it to keep counts balanced.
-    let now = ProcessInfo.processInfo.systemUptime
-    if !keepPointer && hidden && now >= nextCheck {
-      nextCheck = now + 0.008
-      if visible?() == true {
-        CGDisplayShowCursor(0)
-        hidden = CGDisplayHideCursor(0) == .success
-      }
+
+  @objc func refresh(_ link: CADisplayLink) {
+    guard !paused, !sleeping else { return }
+    if lowPower && now - lastFrame < 1.0 / 60 - 0.002 { return }
+    if args.contains("--benchmark-drag") {
+      let t = link.timestamp
+      drawFrame(
+        testPoint: NSPoint(x: 650 + 220 * sin(t * 3), y: 480 + 100 * cos(t * 2)), testLeft: true)
+    } else {
+      drawFrame()
     }
-    let p = testPoint ?? NSEvent.mouseLocation
-    let left = testLeft ?? (NSEvent.pressedMouseButtons & 1 != 0)
+  }
+
+  func moveDot(_ p: NSPoint) {
+    dot.setFrameOrigin(NSPoint(x: p.x - 12, y: p.y - 12))
+  }
+  func applyOpacity() {
+    let opacity = min(1, max(0.1, defaults.double(forKey: "opacity")))
+    for layer in overlays {
+      layer.panel.alphaValue = opacity
+      layer.ball.alphaValue = opacity
+    }
+  }
+
+  func clearDisplays() {
+    clock?.invalidate()
+    clock = nil
+    desktopFrame = nil
+    for layer in overlays {
+      NotificationCenter.default.removeObserver(
+        self, name: NSWindow.didChangeOcclusionStateNotification, object: layer.panel)
+      layer.hide()
+    }
+    overlays.removeAll()
+    activeDisplay = 0
+    releaseCursor()
+  }
+
+  func configureDisplays() {
+    for display in NSScreen.screens where !overlays.contains(where: { $0.frame == display.frame }) {
+      let layer = DisplayOverlay(frame: display.frame, display: display)
+      overlays.append(layer)
+      NotificationCenter.default.addObserver(
+        self, selector: #selector(visibilityChanged),
+        name: NSWindow.didChangeOcclusionStateNotification, object: layer.panel)
+    }
+    guard !overlays.isEmpty else { return }
+    desktopFrame = Self.desktopBounds(overlays.map { $0.frame })
+    applyOpacity()
+    motion.reset()
+    sounds.stop()
+    turning = false
+  }
+
+  func selectDisplay(at point: NSPoint) {
+    let index = overlays.firstIndex { $0.frame.contains(point) } ?? activeDisplay
+    guard clock == nil || index != activeDisplay else { return }
+    let previous = overlays[activeDisplay]
+    activeDisplay = index
+    if clock != nil,
+      previous.display.maximumFramesPerSecond == overlays[index].display.maximumFramesPerSecond
+    {
+      return
+    }
+    clock?.invalidate()
+    // A window-based link stops when its slice is ordered out during a crossing.
+    if overlays.count == 1 {
+      clock = panel.displayLink(target: self, selector: #selector(refresh(_:)))
+    } else {
+      clock = overlays[index].display.displayLink(
+        target: self, selector: #selector(refresh(_:)))
+    }
+    configureRate()
+    clock?.add(to: .main, forMode: .common)
+  }
+
+  static func desktopBounds(_ displays: [NSRect]) -> NSRect {
+    displays.reduce(.null) { $0.union($1) }
+  }
+
+  func drawFrame(
+    _ action: String = "", _ dx: CGFloat = 0, _ dy: CGFloat = 0,
+    testPoint: NSPoint? = nil, testLeft: Bool? = nil
+  ) {
+    guard !paused else { return }
+    let p = testPoint ?? (testing ? NSPoint(x: 450, y: 400) : NSEvent.mouseLocation)
+    // Keep one coordinate space across seams, including displays left of or above the primary.
+    if desktopFrame == nil { configureDisplays() }
+    guard let frame = desktopFrame else { return }
+    selectDisplay(at: p)
+    let t = now
+    let dt = min(sleeping ? 0.15 : 0.05, max(0.001, t - lastFrame))
+    lastFrame = t
+    lastPosition = p
     let wasDragging = dragging
-    if left {
+    if testLeft ?? (!testing && NSEvent.pressedMouseButtons & 1 != 0) {
       if let start = pressOrigin {
         if hypot(p.x - start.x, p.y - start.y) >= 3 { dragging = true }
       } else {
@@ -383,101 +492,73 @@ final class App: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavi
       dragging = false
       pressOrigin = nil
     }
-    guard p != previous || !action.isEmpty || dragging != wasDragging else { return }
-    previous = p
-    dot.setFrameOrigin(NSPoint(x: p.x - 12, y: p.y - 12))
-    if dragging {
+    if dragging || pointer == .system {
       if dot.isVisible { dot.orderOut(nil) }
-    } else if !dot.isVisible {
-      dot.orderFrontRegardless()
-    }
-    if drawn && !keepPointer && supported && !hidden { hidden = CGDisplayHideCursor(0) == .success }
-    guard
-      let frame = NSScreen.screens.first(where: { $0.frame.contains(p) })?.frame ?? screen
-        ?? NSScreen.main?.frame
-    else { return }
-    if screen != frame {
-      screen = frame
-      panel.setFrame(frame, display: true)
-      panel.orderFrontRegardless()
-      web.evaluateJavaScript("stopCat()")
+    } else {
+      moveDot(p)
+      if !dot.isVisible { dot.orderFrontRegardless() }
     }
     let command = dragging ? "drag" : (wasDragging ? "drop" : action)
-    web.evaluateJavaScript(
-      "input(\(p.x-frame.minX),\(frame.maxY-p.y),'\(coat)',\(scale),'\(command)',\(dx),\(dy))"
-    ) { [weak self] _, error in
-      if let error { self?.fail(error.localizedDescription) }
-    }
-  }
-  func fail(_ error: String) {
-    NSLog("CatCursor: %@", error)
-    paused = true
-    restore()
-    menu()
-    status.button?.toolTip = error
-  }
-  func userContentController(
-    _ controller: WKUserContentController, didReceive message: WKScriptMessage
-  ) {
-    if let info = message.body as? String, info.hasPrefix("fps ") {
-      status.button?.toolTip =
-        "猫咪动画 · " + info.replacingOccurrences(of: "worstMs", with: "最长帧间隔 (ms)")
-      if benchmarkDrag || CommandLine.arguments.contains("--benchmark") {
-        print(info)
-        quit()
+    let animal = pet
+    do {
+      let (a, b) = try motion.next([
+        t * 1000, dt, p.x - frame.minX, frame.maxY - p.y, frame.width, frame.height,
+        animal.key, defaults.double(forKey: "scale"), command, dx, dy,
+      ])
+      for layer in overlays {
+        layer.show(a, in: layer.body, on: layer.panel, desktop: frame)
+        layer.show(b, in: layer.wool, on: layer.ball, desktop: frame)
       }
-      return
-    }
-    switch message.body as? String {
-    case "ready":
-      ready = true
-      configureRate()
-      move()
-    case "drawn":
-      drawn = true
-      previous = nil
-      move()
-      if CommandLine.arguments.contains("--self-test") {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-          let active = self.hidden != self.keepPointer && self.visible?() == self.keepPointer
-          self.toggle()
-          let restored = !self.dot.isVisible && !self.panel.isVisible && self.visible?() == true
-          self.toggle()
-          let resumed =
-            self.dot.isVisible && self.panel.isVisible && self.visible?() == self.keepPointer
-          print("remote", self.remote.active, "mode", active, "pause", restored, "resume", resumed)
-          self.timer?.invalidate()
-          let p = NSPoint(x: 400, y: 480)
-          let q = NSPoint(x: 450, y: 480)
-          self.move("left", testPoint: p, testLeft: true)
-          let click = self.dot.isVisible
-          self.move(testPoint: q, testLeft: true)
-          let drag = !self.dot.isVisible && self.dragging
-          DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            self.web.evaluateJavaScript("held && grabbed && !ballCanvas.hidden && !!yarn") {
-              value, error in
-              print("click", click, "drag", drag, "yarn", value as? Bool == true)
-              self.move(testPoint: q, testLeft: false)
-              print("laser restored", self.dot.isVisible && !self.dragging)
-              DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) {
-                self.web.evaluateJavaScript("!held && !yarn && ballCanvas.hidden") { result, _ in
-                  print("fade", result as? Bool == true)
-                  self.quit()
-                }
-              }
-            }
-          }
+      visibilityChanged()
+      if turning != (a[4] == 1) {
+        turning = a[4] == 1
+        if turning && soundEnabled && volume.audible {
+          sounds.turn(animal)
+        } else {
+          sounds.endTurn()
         }
       }
-    default: fail(String(describing: message.body))
+      if soundEnabled && volume.audible && (command == "up" || command == "down") {
+        sounds.call(animal, up: command == "up")
+      }
+      if a[3] == 1 && t >= activeUntil { sleep() } else { wake() }
+      stats(t)
+    } catch {
+      paused = true
+      restore()
+      menu()
+      status.button?.toolTip = error.localizedDescription
+      if testing {
+        print(error.localizedDescription)
+        exit(1)
+      }
     }
   }
-  func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-    ready = false
-    drawn = false
-    restore()
-    webView.reload()
+
+  func stats(_ t: Double) {
+    if statsStart == 0 {
+      statsStart = t
+      previousTick = t
+      return
+    }
+    frames += 1
+    worst = max(worst, t - previousTick)
+    previousTick = t
+    if t - statsStart >= 3 {
+      let report = String(
+        format: localized("%.1f FPS · 最长帧间隔 %.1f ms", "%.1f FPS · Longest frame %.1f ms"),
+        Double(frames) / (t - statsStart), worst * 1000)
+      status.button?.toolTip = report
+      if args.contains("--benchmark-drag") || args.contains("--benchmark") {
+        print(report)
+        quit()
+      }
+      statsStart = t
+      frames = 0
+      worst = 0
+    }
   }
+  var previousTick = 0.0
 }
 let app = NSApplication.shared
 let delegate = App()
